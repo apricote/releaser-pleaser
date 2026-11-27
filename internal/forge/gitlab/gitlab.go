@@ -39,8 +39,9 @@ var ErrPaginationNotAdvancing = errors.New("pagination is not advancing")
 type GitLab struct {
 	options *Options
 
-	client *gitlab.Client
-	log    *slog.Logger
+	client           *gitlab.Client
+	ciJobTokenClient *gitlab.Client
+	log              *slog.Logger
 }
 
 func (g *GitLab) RepoURL() string {
@@ -360,14 +361,24 @@ func (g *GitLab) PendingReleases(ctx context.Context, pendingLabel releasepr.Lab
 }
 
 func (g *GitLab) CreateRelease(ctx context.Context, commit git.Commit, title, changelog string, _, _ bool) error {
-	_, _, err := g.client.Releases.CreateRelease(g.options.Path, &gitlab.CreateReleaseOptions{
+	releaseOpts := &gitlab.CreateReleaseOptions{
 		Name:        &title,
 		TagName:     &title,
 		Description: &changelog,
 		Ref:         &commit.Hash,
-	}, gitlab.WithContext(ctx))
+	}
+
+	_, _, err := g.client.Releases.CreateRelease(g.options.Path, releaseOpts, gitlab.WithContext(ctx))
 	if err != nil {
-		return err
+		if g.ciJobTokenClient != nil {
+			g.log.Info("Release creation failed with error, attempting again using job token", "err", err)
+			_, _, err := g.ciJobTokenClient.Releases.CreateRelease(g.options.Path, releaseOpts, gitlab.WithContext(ctx))
+			if err != nil {
+				return err
+			}
+		} else {
+			return err
+		}
 	}
 
 	return nil
@@ -493,11 +504,21 @@ func New(log *slog.Logger, options *Options) (*GitLab, error) {
 		return nil, err
 	}
 
+	var jobClient *gitlab.Client
+	if ciToken := os.Getenv("CI_JOB_TOKEN"); ciToken != "" {
+		var err error
+		jobClient, err = gitlab.NewJobClient(os.Getenv("CI_JOB_TOKEN"), options.ClientOptions()...)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	gl := &GitLab{
 		options: options,
 
-		client: client,
-		log:    log,
+		client:           client,
+		ciJobTokenClient: jobClient,
+		log:              log,
 	}
 
 	return gl, nil
